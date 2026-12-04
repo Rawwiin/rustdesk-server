@@ -82,8 +82,10 @@ mod tests {
             let server_addr = listener.local_addr().unwrap();
             let client_io = TcpStream::connect(server_addr).await.unwrap();
             let (server_io, _) = listener.accept().await.unwrap();
-            let mut client = FramedStream::from(client_io, client_io.local_addr().unwrap());
-            let mut server = FramedStream::from(server_io, server_io.local_addr().unwrap());
+            let client_local_addr = client_io.local_addr().unwrap();
+            let server_local_addr = server_io.local_addr().unwrap();
+            let mut client = FramedStream::from(client_io, client_local_addr);
+            let mut server = FramedStream::from(server_io, server_local_addr);
 
             let server_handshake = handshake(&mut server, &server_sk);
             let client_handshake = async {
