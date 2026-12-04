@@ -50,8 +50,10 @@ enum Data {
 const REG_TIMEOUT: i64 = 30_000;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
+type SecureTcpSink = mpsc::UnboundedSender<Vec<u8>>;
 enum Sink {
     TcpStream(TcpStreamSink),
+    TcpSecure(SecureTcpSink),
     Ws(WsSink),
 }
 type Sender = mpsc::UnboundedSender<Data>;
@@ -931,6 +933,9 @@ impl RendezvousServer {
                     Sink::TcpStream(s) => {
                         allow_err!(s.send(Bytes::from(bytes)).await);
                     }
+                    Sink::TcpSecure(tx) => {
+                        allow_err!(tx.send(bytes));
+                    }
                     Sink::Ws(ws) => {
                         allow_err!(ws.send(tungstenite::Message::Binary(Bytes::from(bytes))).await);
                     }
@@ -1306,6 +1311,9 @@ impl RendezvousServer {
                 }
             }
         } else {
+            if self.inner.sk.is_some() && crate::secure_tcp::is_secure_client(&stream).await {
+                return self.handle_secure_tcp(stream, addr, key).await;
+            }
             let mut framed = Framed::new(stream, BytesCodec::new());
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
             let (a, mut b) = framed.split();
@@ -1313,6 +1321,54 @@ impl RendezvousServer {
             while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
                 if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
                     break;
+                }
+            }
+        }
+        if sink.is_none() {
+            self.tcp_punch.lock().await.remove(&try_into_v4(addr));
+        }
+        log::debug!("Tcp connection from {:?} closed", addr);
+        Ok(())
+    }
+
+    async fn handle_secure_tcp(
+        &mut self,
+        stream: TcpStream,
+        addr: SocketAddr,
+        key: &str,
+    ) -> ResultType<()> {
+        let mut stream = FramedStream::from(stream, addr);
+        stream.codec_mut().set_max_packet_length(*MAX_MESSAGE);
+        let Some(sk) = self.inner.sk.clone() else {
+            return Ok(());
+        };
+        crate::secure_tcp::handshake(&mut stream, &sk).await?;
+        log::info!("TCP secure handshake completed from {:?}", addr);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        // 保留一个发送端，避免 tcp_punch 中的 sink 被取走后 rx 立即返回 None。
+        let _outbound_tx = tx.clone();
+        let mut sink = Some(Sink::TcpSecure(tx));
+        loop {
+            tokio::select! {
+                frame = stream.next_timeout(30_000) => {
+                    let Some(frame) = frame else { break };
+                    let bytes = match frame {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            log::warn!("secure tcp read failed from {:?}: {}", addr, err);
+                            break;
+                        }
+                    };
+                    if !self.handle_tcp(&bytes, &mut sink, addr, key, false).await {
+                        break;
+                    }
+                }
+                Some(bytes) = rx.recv() => {
+                    if let Err(err) = stream.send_raw(bytes).await {
+                        log::warn!("secure tcp write failed to {:?}: {}", addr, err);
+                        break;
+                    }
                 }
             }
         }
