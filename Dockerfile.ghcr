@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1
+#
+# GHCR 多阶段镜像：
+#   1) rust:bookworm 内原生编译 hbbs / hbbr / rustdesk-utils
+#      （buildx 按平台分别在各自容器里构建，无需交叉编译工具链）
+#   2) debian-slim + s6-overlay 组装，与 docker/Dockerfile 相同的运行时布局
+#
+# 构建上下文必须是仓库根目录，且 libs/hbb_common 子模块内容需存在
+# （CI 中 checkout 需 submodules: recursive）。
+
+FROM rust:bookworm AS build
+WORKDIR /src
+COPY . .
+# 缓存 cargo registry 与 target，重复构建显著提速
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --bins \
+ && mkdir -p /out \
+ && cp target/release/hbbs target/release/hbbr target/release/rustdesk-utils /out/
+
+FROM debian:bookworm-slim
+ARG S6_OVERLAY_VERSION=3.2.0.0
+# buildx 自动注入 TARGETARCH（amd64/arm64/arm/386），映射到 s6-overlay 的架构名
+ARG TARGETARCH
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) s6=x86_64 ;; \
+      arm64) s6=aarch64 ;; \
+      arm)   s6=armhf   ;; \
+      386)   s6=i686    ;; \
+      *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates wget; \
+    rm -rf /var/lib/apt/lists/*; \
+    wget -q "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz" -O /tmp/s6-noarch.tar.xz; \
+    wget -q "https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-${s6}.tar.xz" -O /tmp/s6-arch.tar.xz; \
+    tar -C / -Jxpf /tmp/s6-noarch.tar.xz; \
+    tar -C / -Jxpf /tmp/s6-arch.tar.xz; \
+    rm /tmp/s6-*.tar.xz; \
+    ln -sfn /run /var/run
+
+COPY docker/rootfs /
+COPY --from=build /out/ /usr/bin/
+
+ENV RELAY=relay.example.com
+ENV ENCRYPTED_ONLY=0
+
+EXPOSE 21115 21116 21116/udp 21117 21118 21119
+
+HEALTHCHECK --interval=10s --timeout=5s CMD /usr/bin/healthcheck.sh
+
+WORKDIR /data
+
+VOLUME /data
+
+ENTRYPOINT ["/init"]

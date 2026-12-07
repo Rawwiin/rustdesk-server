@@ -1,0 +1,93 @@
+name: docker-ghcr
+
+# 推送到分支或 tag 时自动编译并推送多架构镜像到 GHCR。
+#
+# 镜像地址: ghcr.io/<owner 小写>/rustdesk-server
+#   - 分支推送: edge, edge-<branch>-<short-sha>
+#   - tag 推送 (v* / secure-v*): <tag 原名>, latest
+#
+# 注意事项：
+#   1. GHCR 包默认私有，首次推送成功后需到
+#      GitHub 仓库 Packages 页面将包改为 Public，
+#      否则外部机器无法匿名 docker pull。
+#   2. GITHUB_TOKEN 自带 packages:write，无需额外配置 secret。
+#   3. arm64 走 QEMU 模拟编译较慢，如只需 amd64 可删除 arm64 平台。
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - secure-tcp-v0
+    tags:
+      - 'v*'
+      - 'secure-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  docker:
+    name: Build & push GHCR image
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # GHCR 仓库名必须全小写
+      - name: Resolve image name
+        id: image
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          echo "image=ghcr.io/${owner}/rustdesk-server" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve image tags
+        id: tags
+        run: |
+          IMAGE="${{ steps.image.outputs.image }}"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE}:${GITHUB_REF_NAME}"
+              echo "${IMAGE}:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            # 分支名可能含 /，docker tag 不允许，替换为 -
+            branch="${GITHUB_REF_NAME//\//-}"
+            sha=$(git rev-parse --short HEAD)
+            {
+              echo "tags<<EOF"
+              echo "${IMAGE}:edge-${branch}-${sha}"
+              echo "${IMAGE}:edge"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.ghcr
+          # arm64 走 QEMU 较慢；只需要 amd64 时注释掉下一行
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ steps.tags.outputs.tags }}

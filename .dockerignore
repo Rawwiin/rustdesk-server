@@ -1,0 +1,19 @@
+# GHCR 镜像构建上下文（仓库根目录）的排除清单。
+# 注意：libs/hbb_common 是必需的子模块内容，docker/rootfs 是运行时布局，均不能排除。
+.git
+.github
+target
+*.log
+.vscode
+.devin
+.planning
+.dockerignore
+
+# 与本镜像无关的目录，减小构建上下文
+docs
+debian
+kubernetes
+systemd
+rcd
+tests
+ui
